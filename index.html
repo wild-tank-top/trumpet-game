@@ -1,0 +1,978 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>楽器合成ゲーム</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{
+  background:linear-gradient(160deg,#0d0d1a 0%,#12182e 50%,#0a1020 100%);
+  min-height:100vh;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;
+  font-family:'Hiragino Kaku Gothic ProN','Meiryo',sans-serif;
+  color:#fff;overflow:hidden;
+}
+h1{
+  font-size:20px;letter-spacing:4px;margin-bottom:12px;
+  background:linear-gradient(90deg,#FFD700,#FF8C42,#FFD700);
+  -webkit-background-clip:text;-webkit-text-fill-color:transparent;background-clip:text;
+  filter:drop-shadow(0 0 12px rgba(255,180,0,0.6));
+}
+#scoreBoard{
+  display:flex;align-items:center;justify-content:space-between;
+  width:400px;margin-bottom:10px;padding:10px 20px;
+  background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.12);
+  border-radius:12px;backdrop-filter:blur(6px);
+  box-shadow:0 4px 24px rgba(0,0,0,0.4),inset 0 1px 0 rgba(255,255,255,0.08);
+}
+.sb-item{display:flex;flex-direction:column;align-items:center;gap:2px}
+.sb-label{font-size:9px;letter-spacing:3px;color:rgba(255,255,255,0.4);text-transform:uppercase}
+.sb-value{font-size:22px;font-weight:700;color:#FFD700;text-shadow:0 0 14px rgba(255,200,0,0.6);min-width:60px;text-align:center}
+#nextCanvas{display:block;border-radius:50%;box-shadow:0 0 10px rgba(255,255,255,0.15)}
+#gameArea{position:relative}
+#gameCanvas{
+  display:block;border:1px solid rgba(255,255,255,0.15);border-radius:8px;
+  box-shadow:0 8px 40px rgba(0,0,0,0.6),inset 0 0 60px rgba(0,0,0,0.3);cursor:crosshair;
+}
+#gameOverlay{
+  position:absolute;top:0;left:0;width:100%;height:100%;
+  background:rgba(0,0,0,0.85);display:none;flex-direction:column;
+  align-items:center;justify-content:center;border-radius:8px;backdrop-filter:blur(4px);
+}
+#gameOverlay.show{display:flex}
+#gameOverlay h2{
+  font-size:40px;margin-bottom:10px;
+  background:linear-gradient(90deg,#ff6b6b,#ff4040);
+  -webkit-background-clip:text;-webkit-text-fill-color:transparent;background-clip:text;
+  filter:drop-shadow(0 0 16px rgba(255,80,80,0.7));
+}
+#gameOverlay p{font-size:15px;color:rgba(255,255,255,0.5);margin-bottom:6px}
+#gameOverlay .final-v{font-size:36px;font-weight:700;color:#FFD700;margin-bottom:28px;text-shadow:0 0 18px rgba(255,200,0,0.7)}
+#restartBtn{
+  padding:13px 40px;font-size:16px;font-family:inherit;letter-spacing:2px;
+  background:linear-gradient(135deg,#6c63ff,#a855f7);color:#fff;border:none;
+  border-radius:30px;cursor:pointer;box-shadow:0 4px 20px rgba(108,99,255,0.5);
+  transition:transform 0.15s,box-shadow 0.15s;
+}
+#restartBtn:hover{transform:scale(1.06);box-shadow:0 6px 28px rgba(108,99,255,0.8)}
+#hint{margin-top:10px;font-size:11px;color:rgba(255,255,255,0.3);letter-spacing:1px}
+</style>
+</head>
+<body>
+
+<h1>🎺 楽器合成ゲーム</h1>
+<div id="scoreBoard">
+  <div class="sb-item"><span class="sb-label">Score</span><span class="sb-value" id="scoreDisplay">0</span></div>
+  <div class="sb-item"><span class="sb-label">Next</span><canvas id="nextCanvas" width="52" height="52"></canvas></div>
+  <div class="sb-item"><span class="sb-label">Best</span><span class="sb-value" id="highScoreDisplay">0</span></div>
+</div>
+<div id="gameArea">
+  <canvas id="gameCanvas" width="400" height="580"></canvas>
+  <div id="gameOverlay">
+    <h2>GAME OVER</h2><p>最終スコア</p>
+    <div class="final-v" id="finalScore">0</div>
+    <button id="restartBtn" onclick="restartGame()">もう一度 ▶</button>
+  </div>
+</div>
+<div id="hint">クリックで落とす ／ 同じ楽器が合体すると進化！</div>
+
+<script>
+// ================================================================
+//  定数
+// ================================================================
+const W=400, H=580;
+const GRAVITY      = 0.38;  // 重力加速度
+const BOUNCE       = 0.20;  // 跳ね返り係数
+const FLOOR_FRIC   = 0.92;  // 床の摩擦（高いほど滑りにくい）
+const WALL_FRIC    = 0.98;  // 壁の摩擦
+const DANGER_Y     = 90;    // 危険ライン
+const ITER         = 5;     // 衝突解決の反復回数（多いほど安定）
+const MAX_VEL      = 18;    // 最大速度（壁貫通防止）
+const MIN_DROP_MS  = 520;   // 落下の最小間隔（ms）
+const MAX_WAIT_MS  = 1400;  // 着地まで待つ最大時間（ms）
+
+// ================================================================
+//  楽器定義
+//  drawW/drawH: 視覚的な縦横比（当たり判定の radius r はそのまま）
+//    - トランペット系 → 横長 (drawW > 1)
+//    - ホルン        → ほぼ円形 (drawW ≒ 1)
+//    - トロンボーン  → 大きく横長 (drawW = 1.5)
+//    - チューバ      → やや縦長 (drawH > 1)
+// ================================================================
+const INSTRUMENTS=[
+
+{name:'マウスピース',r:14,col:'#FF8FAB',score:1,
+ drawW:1.0,drawH:1.0,  // 円形
+ svg:`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+<defs>
+  <radialGradient id="bg" cx="38%" cy="33%" r="65%">
+    <stop offset="0%" stop-color="#FFD0DE"/><stop offset="100%" stop-color="#B02040"/>
+  </radialGradient>
+  <linearGradient id="g" x1="10%" y1="5%" x2="90%" y2="95%">
+    <stop offset="0%" stop-color="#FFF5B0"/><stop offset="45%" stop-color="#FFD700"/><stop offset="100%" stop-color="#8B6000"/>
+  </linearGradient>
+</defs>
+<circle cx="50" cy="50" r="49" fill="url(#bg)"/>
+<ellipse cx="34" cy="34" rx="20" ry="14" fill="rgba(255,255,255,0.10)"/>
+<ellipse cx="50" cy="27" rx="26" ry="10" fill="url(#g)" stroke="#8B6000" stroke-width="0.8"/>
+<ellipse cx="50" cy="27" rx="17" ry="6.5" fill="rgba(60,10,20,0.55)"/>
+<ellipse cx="44" cy="25" rx="7" ry="3" fill="rgba(255,255,200,0.25)" transform="rotate(-10,44,25)"/>
+<path d="M24 29 Q19 58 33 70 L67 70 Q81 58 76 29 Q63 35 50 36 Q37 35 24 29Z" fill="url(#g)" stroke="#8B6000" stroke-width="0.7"/>
+<path d="M24 31 Q20 54 30 64" fill="none" stroke="rgba(255,255,180,0.50)" stroke-width="2" stroke-linecap="round"/>
+<rect x="43" y="70" width="14" height="13" rx="5" fill="url(#g)" stroke="#8B6000" stroke-width="0.8"/>
+<rect x="44" y="71" width="5" height="4" rx="2" fill="rgba(255,255,180,0.35)"/>
+<ellipse cx="50" cy="83" rx="7" ry="3" fill="#C89000"/>
+<ellipse cx="47" cy="82" rx="3" ry="1.5" fill="rgba(255,255,180,0.40)"/>
+<circle cx="50" cy="50" r="48" fill="none" stroke="rgba(255,255,255,0.18)" stroke-width="1.5"/>
+</svg>`},
+
+{name:'ピッコロTp',r:20,col:'#FF6B6B',score:3,
+ drawW:1.15,drawH:0.90, // 少し横長（コンパクトなトランペット）
+ svg:`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+<defs>
+  <radialGradient id="bg" cx="38%" cy="33%" r="65%">
+    <stop offset="0%" stop-color="#FFBBBB"/><stop offset="100%" stop-color="#AA1818"/>
+  </radialGradient>
+  <linearGradient id="g" x1="10%" y1="5%" x2="90%" y2="95%">
+    <stop offset="0%" stop-color="#FFF5B0"/><stop offset="45%" stop-color="#FFD700"/><stop offset="100%" stop-color="#8B6000"/>
+  </linearGradient>
+  <linearGradient id="v" x1="0%" y1="0%" x2="0%" y2="100%">
+    <stop offset="0%" stop-color="#FFE55C"/><stop offset="100%" stop-color="#A07000"/>
+  </linearGradient>
+</defs>
+<circle cx="50" cy="50" r="49" fill="url(#bg)"/>
+<ellipse cx="32" cy="32" rx="18" ry="13" fill="rgba(255,255,255,0.09)"/>
+<rect x="10" y="40" width="54" height="9" rx="4.5" fill="url(#g)" stroke="#7A5000" stroke-width="1"/>
+<rect x="6"  y="42" width="6" height="5" rx="2.5" fill="url(#g)" stroke="#7A5000" stroke-width="0.8"/>
+<path d="M64 40 L64 49 L80 56 L85 51 L85 38 L80 33Z" fill="url(#g)" stroke="#7A5000" stroke-width="1"/>
+<ellipse cx="85" cy="44" rx="4" ry="10" fill="rgba(255,255,160,0.30)"/>
+<rect x="14" y="49" width="8" height="19" rx="3" fill="url(#v)" stroke="#7A5000" stroke-width="0.8"/>
+<rect x="26" y="49" width="8" height="19" rx="3" fill="url(#v)" stroke="#7A5000" stroke-width="0.8"/>
+<rect x="38" y="49" width="8" height="19" rx="3" fill="url(#v)" stroke="#7A5000" stroke-width="0.8"/>
+<rect x="50" y="49" width="8" height="19" rx="3" fill="url(#v)" stroke="#7A5000" stroke-width="0.8"/>
+<ellipse cx="18" cy="40" rx="5" ry="3.5" fill="url(#g)" stroke="#7A5000" stroke-width="0.7"/>
+<ellipse cx="30" cy="40" rx="5" ry="3.5" fill="url(#g)" stroke="#7A5000" stroke-width="0.7"/>
+<ellipse cx="42" cy="40" rx="5" ry="3.5" fill="url(#g)" stroke="#7A5000" stroke-width="0.7"/>
+<ellipse cx="54" cy="40" rx="5" ry="3.5" fill="url(#g)" stroke="#7A5000" stroke-width="0.7"/>
+<rect x="14" y="65" width="44" height="5" rx="2.5" fill="url(#g)" stroke="#7A5000" stroke-width="0.7" opacity="0.8"/>
+<path d="M15 42 Q15 58 14 69" fill="none" stroke="rgba(255,255,180,0.4)" stroke-width="3" stroke-linecap="round"/>
+<circle cx="50" cy="50" r="48" fill="none" stroke="rgba(255,255,255,0.18)" stroke-width="1.5"/>
+</svg>`},
+
+{name:'トランペット',r:28,col:'#FF8C42',score:6,
+ drawW:1.25,drawH:0.86, // 横長
+ svg:`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+<defs>
+  <radialGradient id="bg" cx="38%" cy="33%" r="65%">
+    <stop offset="0%" stop-color="#FFE0A0"/><stop offset="100%" stop-color="#AA4400"/>
+  </radialGradient>
+  <linearGradient id="g" x1="10%" y1="5%" x2="90%" y2="95%">
+    <stop offset="0%" stop-color="#FFF5B0"/><stop offset="45%" stop-color="#FFD700"/><stop offset="100%" stop-color="#8B6000"/>
+  </linearGradient>
+  <linearGradient id="v" x1="0%" y1="0%" x2="0%" y2="100%">
+    <stop offset="0%" stop-color="#FFE55C"/><stop offset="100%" stop-color="#A07000"/>
+  </linearGradient>
+  <filter id="sh"><feDropShadow dx="1" dy="2" stdDeviation="1.5" flood-opacity="0.40"/></filter>
+</defs>
+<circle cx="50" cy="50" r="49" fill="url(#bg)"/>
+<ellipse cx="32" cy="32" rx="20" ry="14" fill="rgba(255,255,255,0.10)"/>
+<g filter="url(#sh)">
+  <rect x="9" y="41" width="57" height="9" rx="4.5" fill="url(#g)" stroke="#7A5000" stroke-width="1"/>
+  <rect x="5"  y="43" width="6" height="5" rx="2.5" fill="url(#g)" stroke="#7A5000" stroke-width="0.8"/>
+  <path d="M66 41 L66 50 L84 58 L90 52 L90 38 L84 32Z" fill="url(#g)" stroke="#7A5000" stroke-width="1"/>
+  <ellipse cx="90" cy="45" rx="4.5" ry="12" fill="rgba(255,255,160,0.30)"/>
+  <rect x="17" y="50" width="9" height="21" rx="4" fill="url(#v)" stroke="#7A5000" stroke-width="0.8"/>
+  <rect x="30" y="50" width="9" height="21" rx="4" fill="url(#v)" stroke="#7A5000" stroke-width="0.8"/>
+  <rect x="43" y="50" width="9" height="21" rx="4" fill="url(#v)" stroke="#7A5000" stroke-width="0.8"/>
+  <ellipse cx="21.5" cy="41" rx="5.5" ry="4" fill="url(#g)" stroke="#7A5000" stroke-width="0.8"/>
+  <ellipse cx="34.5" cy="41" rx="5.5" ry="4" fill="url(#g)" stroke="#7A5000" stroke-width="0.8"/>
+  <ellipse cx="47.5" cy="41" rx="5.5" ry="4" fill="url(#g)" stroke="#7A5000" stroke-width="0.8"/>
+  <rect x="17" y="68" width="35" height="5" rx="2.5" fill="url(#g)" stroke="#7A5000" stroke-width="0.7" opacity="0.85"/>
+</g>
+<path d="M10 43 Q10 51 17 55" fill="none" stroke="rgba(255,255,180,0.40)" stroke-width="2.5" stroke-linecap="round"/>
+<path d="M66 43 Q75 40 82 35" fill="none" stroke="rgba(255,255,180,0.35)" stroke-width="2" stroke-linecap="round"/>
+<circle cx="50" cy="50" r="48" fill="none" stroke="rgba(255,255,255,0.18)" stroke-width="1.5"/>
+</svg>`},
+
+{name:'フリューゲル',r:36,col:'#FFB627',score:10,
+ drawW:1.22,drawH:0.88, // 横長（大きいベル分）
+ svg:`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+<defs>
+  <radialGradient id="bg" cx="38%" cy="33%" r="65%">
+    <stop offset="0%" stop-color="#FFF0A0"/><stop offset="100%" stop-color="#AA7A00"/>
+  </radialGradient>
+  <linearGradient id="g" x1="10%" y1="5%" x2="90%" y2="95%">
+    <stop offset="0%" stop-color="#FFF5B0"/><stop offset="45%" stop-color="#FFD700"/><stop offset="100%" stop-color="#8B6000"/>
+  </linearGradient>
+  <linearGradient id="v" x1="0%" y1="0%" x2="0%" y2="100%">
+    <stop offset="0%" stop-color="#FFE55C"/><stop offset="100%" stop-color="#A07000"/>
+  </linearGradient>
+  <filter id="sh"><feDropShadow dx="1" dy="2" stdDeviation="2" flood-opacity="0.45"/></filter>
+</defs>
+<circle cx="50" cy="50" r="49" fill="url(#bg)"/>
+<ellipse cx="32" cy="32" rx="22" ry="15" fill="rgba(255,255,255,0.10)"/>
+<g filter="url(#sh)">
+  <rect x="9" y="41" width="53" height="9" rx="4.5" fill="url(#g)" stroke="#7A5000" stroke-width="1"/>
+  <rect x="5"  y="43" width="6" height="5" rx="2.5" fill="url(#g)" stroke="#7A5000" stroke-width="0.8"/>
+  <path d="M62 41 L62 50 L88 66 L94 57 L94 35 L88 25Z" fill="url(#g)" stroke="#7A5000" stroke-width="1.2"/>
+  <ellipse cx="94" cy="46" rx="5" ry="18" fill="rgba(255,255,160,0.28)"/>
+  <rect x="15" y="50" width="9" height="22" rx="4" fill="url(#v)" stroke="#7A5000" stroke-width="0.8"/>
+  <rect x="28" y="50" width="9" height="22" rx="4" fill="url(#v)" stroke="#7A5000" stroke-width="0.8"/>
+  <rect x="41" y="50" width="9" height="22" rx="4" fill="url(#v)" stroke="#7A5000" stroke-width="0.8"/>
+  <ellipse cx="19.5" cy="41" rx="5.5" ry="4" fill="url(#g)" stroke="#7A5000" stroke-width="0.8"/>
+  <ellipse cx="32.5" cy="41" rx="5.5" ry="4" fill="url(#g)" stroke="#7A5000" stroke-width="0.8"/>
+  <ellipse cx="45.5" cy="41" rx="5.5" ry="4" fill="url(#g)" stroke="#7A5000" stroke-width="0.8"/>
+  <rect x="15" y="69" width="35" height="5" rx="2.5" fill="url(#g)" stroke="#7A5000" stroke-width="0.7" opacity="0.85"/>
+</g>
+<path d="M62 44 Q72 40 80 32" fill="none" stroke="rgba(255,255,180,0.40)" stroke-width="2.5" stroke-linecap="round"/>
+<circle cx="50" cy="50" r="48" fill="none" stroke="rgba(255,255,255,0.18)" stroke-width="1.5"/>
+</svg>`},
+
+{name:'コルネット',r:44,col:'#C9E52F',score:15,
+ drawW:1.18,drawH:0.90, // 中程度の横長
+ svg:`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+<defs>
+  <radialGradient id="bg" cx="38%" cy="33%" r="65%">
+    <stop offset="0%" stop-color="#F0FFA0"/><stop offset="100%" stop-color="#5A7000"/>
+  </radialGradient>
+  <linearGradient id="g" x1="10%" y1="5%" x2="90%" y2="95%">
+    <stop offset="0%" stop-color="#FFF5B0"/><stop offset="45%" stop-color="#FFD700"/><stop offset="100%" stop-color="#8B6000"/>
+  </linearGradient>
+  <linearGradient id="v" x1="0%" y1="0%" x2="0%" y2="100%">
+    <stop offset="0%" stop-color="#FFE55C"/><stop offset="100%" stop-color="#A07000"/>
+  </linearGradient>
+  <filter id="sh"><feDropShadow dx="1" dy="2" stdDeviation="2" flood-opacity="0.45"/></filter>
+</defs>
+<circle cx="50" cy="50" r="49" fill="url(#bg)"/>
+<ellipse cx="32" cy="32" rx="22" ry="15" fill="rgba(255,255,255,0.10)"/>
+<g filter="url(#sh)">
+  <rect x="11" y="42" width="49" height="9" rx="4.5" fill="url(#g)" stroke="#5A5000" stroke-width="1"/>
+  <rect x="7"  y="44" width="6" height="5" rx="2.5" fill="url(#g)" stroke="#5A5000" stroke-width="0.8"/>
+  <path d="M60 42 L60 51 L76 57 L81 52 L81 40 L76 35Z" fill="url(#g)" stroke="#5A5000" stroke-width="1"/>
+  <ellipse cx="81" cy="46" rx="6" ry="13" fill="url(#g)" stroke="#5A5000" stroke-width="0.8"/>
+  <ellipse cx="81" cy="46" rx="3.5" ry="8" fill="rgba(255,255,180,0.30)"/>
+  <rect x="18" y="51" width="9" height="21" rx="4" fill="url(#v)" stroke="#5A5000" stroke-width="0.8"/>
+  <rect x="31" y="51" width="9" height="21" rx="4" fill="url(#v)" stroke="#5A5000" stroke-width="0.8"/>
+  <rect x="44" y="51" width="9" height="21" rx="4" fill="url(#v)" stroke="#5A5000" stroke-width="0.8"/>
+  <ellipse cx="22.5" cy="42" rx="5.5" ry="4" fill="url(#g)" stroke="#5A5000" stroke-width="0.8"/>
+  <ellipse cx="35.5" cy="42" rx="5.5" ry="4" fill="url(#g)" stroke="#5A5000" stroke-width="0.8"/>
+  <ellipse cx="48.5" cy="42" rx="5.5" ry="4" fill="url(#g)" stroke="#5A5000" stroke-width="0.8"/>
+  <rect x="18" y="69" width="32" height="5" rx="2.5" fill="url(#g)" stroke="#5A5000" stroke-width="0.7" opacity="0.85"/>
+</g>
+<circle cx="50" cy="50" r="48" fill="none" stroke="rgba(255,255,255,0.18)" stroke-width="1.5"/>
+</svg>`},
+
+{name:'ホルン',r:53,col:'#4ECDC4',score:21,
+ drawW:1.0,drawH:1.0, // 円形（コイルが丸い）
+ svg:`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+<defs>
+  <radialGradient id="bg" cx="38%" cy="33%" r="65%">
+    <stop offset="0%" stop-color="#A0F8F0"/><stop offset="100%" stop-color="#0A5050"/>
+  </radialGradient>
+  <linearGradient id="g" x1="10%" y1="5%" x2="90%" y2="95%">
+    <stop offset="0%" stop-color="#FFF5B0"/><stop offset="45%" stop-color="#FFD700"/><stop offset="100%" stop-color="#8B6000"/>
+  </linearGradient>
+  <filter id="sh"><feDropShadow dx="1" dy="2" stdDeviation="2" flood-opacity="0.50"/></filter>
+</defs>
+<circle cx="50" cy="50" r="49" fill="url(#bg)"/>
+<ellipse cx="32" cy="32" rx="22" ry="15" fill="rgba(255,255,255,0.10)"/>
+<g filter="url(#sh)">
+  <circle cx="42" cy="50" r="27"
+    fill="none" stroke="url(#g)" stroke-width="8"
+    stroke-dasharray="137 33" stroke-dashoffset="-16" stroke-linecap="round"/>
+  <circle cx="42" cy="50" r="27"
+    fill="none" stroke="rgba(255,255,180,0.35)" stroke-width="2"
+    stroke-dasharray="137 33" stroke-dashoffset="-16" stroke-linecap="round"/>
+  <circle cx="42" cy="50" r="17"
+    fill="none" stroke="url(#g)" stroke-width="6"
+    stroke-dasharray="86 21" stroke-dashoffset="-10" stroke-linecap="round"/>
+  <path d="M63 65 Q72 76 82 82 L89 73 L89 27 L82 18 Q72 24 63 35Z" fill="url(#g)" stroke="#7A5000" stroke-width="1"/>
+  <ellipse cx="89" cy="50" rx="5.5" ry="22" fill="rgba(255,255,160,0.28)"/>
+  <rect x="38" y="16" width="7" height="12" rx="3" fill="url(#g)" stroke="#7A5000" stroke-width="0.8"/>
+</g>
+<circle cx="42" cy="50" r="27"
+  fill="none" stroke="rgba(255,255,200,0.22)" stroke-width="2"
+  stroke-dasharray="30 107" stroke-dashoffset="20" stroke-linecap="round"/>
+<circle cx="50" cy="50" r="48" fill="none" stroke="rgba(255,255,255,0.18)" stroke-width="1.5"/>
+</svg>`},
+
+{name:'トロンボーン',r:63,col:'#45B7D1',score:28,
+ drawW:1.50,drawH:0.72, // 大きく横長（スライドが特徴）
+ svg:`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+<defs>
+  <radialGradient id="bg" cx="38%" cy="33%" r="65%">
+    <stop offset="0%" stop-color="#A0D8F0"/><stop offset="100%" stop-color="#0A3D60"/>
+  </radialGradient>
+  <linearGradient id="g" x1="10%" y1="5%" x2="90%" y2="95%">
+    <stop offset="0%" stop-color="#FFF5B0"/><stop offset="45%" stop-color="#FFD700"/><stop offset="100%" stop-color="#8B6000"/>
+  </linearGradient>
+  <filter id="sh"><feDropShadow dx="1" dy="2" stdDeviation="2" flood-opacity="0.50"/></filter>
+</defs>
+<circle cx="50" cy="50" r="49" fill="url(#bg)"/>
+<ellipse cx="32" cy="32" rx="22" ry="15" fill="rgba(255,255,255,0.10)"/>
+<g filter="url(#sh)">
+  <rect x="11" y="32" width="72" height="8" rx="4" fill="url(#g)" stroke="#7A5000" stroke-width="1"/>
+  <rect x="11" y="55" width="72" height="8" rx="4" fill="url(#g)" stroke="#7A5000" stroke-width="1"/>
+  <path d="M11 36 Q2 47 11 59" fill="none" stroke="url(#g)" stroke-width="7.5" stroke-linecap="round"/>
+  <path d="M11 36 Q2 47 11 59" fill="none" stroke="rgba(255,255,180,0.30)" stroke-width="2" stroke-linecap="round"/>
+  <path d="M83 36 Q92 47 83 59" fill="none" stroke="url(#g)" stroke-width="7" stroke-linecap="round"/>
+  <path d="M83 36 Q92 47 83 59" fill="none" stroke="rgba(255,255,180,0.25)" stroke-width="2" stroke-linecap="round"/>
+  <path d="M77 27 Q81 20 88 16 L94 18 L94 32 Q88 30 81 32 L77 32Z" fill="url(#g)" stroke="#7A5000" stroke-width="1"/>
+  <ellipse cx="94" cy="25" rx="4.5" ry="12" fill="rgba(255,255,160,0.28)"/>
+  <rect x="6" y="34" width="7" height="4" rx="2" fill="url(#g)" stroke="#7A5000" stroke-width="0.8"/>
+  <rect x="38" y="30" width="4" height="11" rx="1.5" fill="url(#g)" stroke="#7A5000" stroke-width="0.5" opacity="0.80"/>
+  <rect x="38" y="54" width="4" height="11" rx="1.5" fill="url(#g)" stroke="#7A5000" stroke-width="0.5" opacity="0.80"/>
+</g>
+<path d="M12 34 L82 34" stroke="rgba(255,255,180,0.25)" stroke-width="1.5" stroke-linecap="round"/>
+<path d="M12 57 L82 57" stroke="rgba(255,255,180,0.20)" stroke-width="1.5" stroke-linecap="round"/>
+<circle cx="50" cy="50" r="48" fill="none" stroke="rgba(255,255,255,0.18)" stroke-width="1.5"/>
+</svg>`},
+
+{name:'チューバ',r:75,col:'#C77DFF',score:36,
+ drawW:0.88,drawH:1.18, // やや縦長（縦置き楽器）
+ svg:`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+<defs>
+  <radialGradient id="bg" cx="38%" cy="33%" r="65%">
+    <stop offset="0%" stop-color="#E8C8FF"/><stop offset="100%" stop-color="#4A0880"/>
+  </radialGradient>
+  <linearGradient id="g" x1="10%" y1="5%" x2="90%" y2="95%">
+    <stop offset="0%" stop-color="#FFF5B0"/><stop offset="45%" stop-color="#FFD700"/><stop offset="100%" stop-color="#8B6000"/>
+  </linearGradient>
+  <linearGradient id="g2" x1="0%" y1="0%" x2="100%" y2="100%">
+    <stop offset="0%" stop-color="#FFE880"/><stop offset="100%" stop-color="#B08000"/>
+  </linearGradient>
+  <radialGradient id="gem" cx="40%" cy="35%" r="60%">
+    <stop offset="0%" stop-color="#FF88FF"/><stop offset="100%" stop-color="#660088"/>
+  </radialGradient>
+  <filter id="sh"><feDropShadow dx="1" dy="3" stdDeviation="3" flood-opacity="0.55"/></filter>
+</defs>
+<circle cx="50" cy="50" r="49" fill="url(#bg)"/>
+<ellipse cx="32" cy="30" rx="24" ry="16" fill="rgba(255,255,255,0.10)"/>
+<g filter="url(#sh)">
+  <path d="M26 42 L32 16 L68 16 L74 42Z" fill="url(#g)" stroke="#7A5000" stroke-width="1.2"/>
+  <ellipse cx="50" cy="16" rx="19" ry="6.5" fill="url(#g)" stroke="#7A5000" stroke-width="1"/>
+  <ellipse cx="50" cy="16" rx="13" ry="4" fill="rgba(60,0,80,0.50)"/>
+  <ellipse cx="47" cy="15" rx="6" ry="2" fill="rgba(255,200,255,0.25)"/>
+  <rect x="42" y="42" width="16" height="30" rx="3" fill="url(#g)" stroke="#7A5000" stroke-width="1"/>
+  <rect x="38" y="44" width="24" height="6" rx="3" fill="url(#g2)" stroke="#7A5000" stroke-width="0.9"/>
+  <rect x="38" y="53" width="24" height="6" rx="3" fill="url(#g2)" stroke="#7A5000" stroke-width="0.9"/>
+  <rect x="38" y="62" width="24" height="6" rx="3" fill="url(#g2)" stroke="#7A5000" stroke-width="0.9"/>
+  <rect x="39" y="45" width="8" height="2" rx="1" fill="rgba(255,255,180,0.45)"/>
+  <rect x="39" y="54" width="8" height="2" rx="1" fill="rgba(255,255,180,0.45)"/>
+  <rect x="39" y="63" width="8" height="2" rx="1" fill="rgba(255,255,180,0.45)"/>
+  <path d="M42 72 Q34 83 43 86 L57 86 Q66 83 58 72" fill="none" stroke="url(#g)" stroke-width="7" stroke-linecap="round"/>
+  <rect x="22" y="46" width="20" height="5" rx="2.5" fill="url(#g)" stroke="#7A5000" stroke-width="0.9"/>
+  <ellipse cx="21" cy="48" rx="4.5" ry="5.5" fill="url(#g)" stroke="#7A5000" stroke-width="0.8"/>
+  <circle cx="72" cy="56" r="5" fill="url(#gem)" stroke="#FFB8FF" stroke-width="1"/>
+  <circle cx="72" cy="56" r="2" fill="rgba(255,255,255,0.60)"/>
+</g>
+<ellipse cx="50" cy="16" rx="8" ry="2.5" fill="rgba(255,255,255,0.20)"/>
+<path d="M32 18 Q26 35 28 46" fill="none" stroke="rgba(255,255,180,0.30)" stroke-width="2.5" stroke-linecap="round"/>
+<circle cx="50" cy="50" r="48" fill="none" stroke="rgba(255,200,255,0.25)" stroke-width="1.5"/>
+</svg>`}
+
+]; // INSTRUMENTS ここまで
+
+// ================================================================
+//  SVG プリロード
+// ================================================================
+const svgImages=new Array(INSTRUMENTS.length).fill(null);
+function preloadSVGs(){
+  return Promise.all(INSTRUMENTS.map((inst,i)=>new Promise(resolve=>{
+    const img=new Image();
+    const blob=new Blob([inst.svg],{type:'image/svg+xml'});
+    const url=URL.createObjectURL(blob);
+    img.onload=()=>{ svgImages[i]=img; URL.revokeObjectURL(url); resolve(); };
+    img.onerror=()=>resolve();
+    img.src=url;
+  })));
+}
+
+// ================================================================
+//  NEXT プレビュー描画
+// ================================================================
+const nextCanvas=document.getElementById('nextCanvas');
+const nctx=nextCanvas.getContext('2d');
+function drawNextPreview(){
+  nctx.clearRect(0,0,52,52);
+  // NEXTキャンバスには「次に来る楽器」(nxtType) を表示する
+  if(svgImages[nxtType]) nctx.drawImage(svgImages[nxtType],1,1,50,50);
+}
+
+// ================================================================
+//  パーティクルシステム
+// ================================================================
+let particles=[], flashes=[], popups=[];
+
+class Particle{
+  constructor(x,y,color){
+    this.x=x; this.y=y;
+    this.vx=(Math.random()-0.5)*11;
+    this.vy=(Math.random()-0.5)*11-2;
+    this.life=1.0; this.decay=0.025+Math.random()*0.04;
+    this.r=1.5+Math.random()*3;
+    this.color=color;
+    this.rot=Math.random()*Math.PI*2;
+    this.rotSpd=(Math.random()-0.5)*0.3;
+  }
+  update(){ this.x+=this.vx; this.y+=this.vy; this.vy+=0.35; this.vx*=0.96; this.life-=this.decay; this.rot+=this.rotSpd; }
+  draw(ctx){
+    ctx.save(); ctx.globalAlpha=Math.max(0,this.life); ctx.fillStyle=this.color;
+    ctx.translate(this.x,this.y); ctx.rotate(this.rot);
+    ctx.fillRect(-this.r/2,-this.r/2,this.r,this.r);
+    ctx.restore();
+  }
+}
+
+class Flash{
+  constructor(x,y,r,color){ this.x=x; this.y=y; this.r=r; this.maxR=r*2.8; this.color=color; this.life=1.0; }
+  update(){ this.r+=(this.maxR-this.r)*0.18; this.life-=0.07; }
+  draw(ctx){
+    ctx.save();
+    ctx.globalAlpha=Math.max(0,this.life)*0.65;
+    ctx.strokeStyle=this.color; ctx.lineWidth=4*this.life;
+    ctx.shadowColor=this.color; ctx.shadowBlur=12;
+    ctx.beginPath(); ctx.arc(this.x,this.y,this.r,0,Math.PI*2); ctx.stroke();
+    ctx.globalAlpha=Math.max(0,this.life)*0.3;
+    ctx.fillStyle='white';
+    ctx.beginPath(); ctx.arc(this.x,this.y,this.r*0.6,0,Math.PI*2); ctx.fill();
+    ctx.restore();
+  }
+}
+
+// big=true のとき大きなテキストで特別表示
+class Popup{
+  constructor(x,y,value,big=false){
+    this.x=x; this.y=y;
+    this.text=(big?'🎺 PERFECT! +':'+')+value;
+    this.life=1.0; this.vy=big?-2.8:-1.8; this.big=big;
+  }
+  update(){ this.y+=this.vy; this.vy*=0.95; this.life-=this.big?0.014:0.022; }
+  draw(ctx){
+    ctx.save(); ctx.globalAlpha=Math.max(0,this.life);
+    const fs=this.big?20:16;
+    ctx.font=`bold ${fs}px sans-serif`;
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.strokeStyle='rgba(0,0,0,0.6)'; ctx.lineWidth=3;
+    ctx.strokeText(this.text,this.x,this.y);
+    ctx.fillStyle=this.big?'#FFD700':'#FFD700';
+    ctx.fillText(this.text,this.x,this.y);
+    ctx.restore();
+  }
+}
+
+// 通常の合体エフェクト
+function createMergeEffect(x,y,type,scoreVal){
+  const col=INSTRUMENTS[type].col;
+  const r  =INSTRUMENTS[type].r;
+  const cnt=6+type*2;
+  for(let i=0;i<cnt;i++) particles.push(new Particle(x,y,col));
+  for(let i=0;i<Math.floor(cnt/2);i++) particles.push(new Particle(x,y,'#FFEEAA'));
+  flashes.push(new Flash(x,y,r,col));
+  popups.push(new Popup(x,y,scoreVal,false));
+}
+
+// チューバ合体時の特別エフェクト（派手に）
+function createTubaEffect(x,y){
+  const col='#C77DFF';
+  for(let i=0;i<35;i++) particles.push(new Particle(x,y,col));
+  for(let i=0;i<20;i++) particles.push(new Particle(x,y,'#FFD700'));
+  for(let i=0;i<10;i++) particles.push(new Particle(x,y,'#FFFFFF'));
+  // 3重に広がるリング
+  flashes.push(new Flash(x,y,40,col));
+  flashes.push(new Flash(x,y,70,'#FFD700'));
+  flashes.push(new Flash(x,y,100,'#FFFFFF'));
+  popups.push(new Popup(x,y,200,true));
+}
+
+// ================================================================
+//  通常合体音（金属衝撃音）
+// ================================================================
+function playMergeSound(type){
+  try{
+    const ac=new(window.AudioContext||window.webkitAudioContext)();
+    // ノイズバースト
+    const bufLen=Math.floor(ac.sampleRate*0.06);
+    const buf=ac.createBuffer(1,bufLen,ac.sampleRate);
+    const d=buf.getChannelData(0);
+    for(let i=0;i<bufLen;i++) d[i]=(Math.random()*2-1)*Math.pow(1-i/bufLen,2.5);
+    const noise=ac.createBufferSource(); noise.buffer=buf;
+    const hpf=ac.createBiquadFilter(); hpf.type='highpass'; hpf.frequency.value=1800+type*250;
+    const ng=ac.createGain();
+    ng.gain.setValueAtTime(0.25+type*0.04,ac.currentTime);
+    ng.gain.exponentialRampToValueAtTime(0.001,ac.currentTime+0.07);
+    noise.connect(hpf); hpf.connect(ng); ng.connect(ac.destination);
+    noise.start(ac.currentTime); noise.stop(ac.currentTime+0.08);
+    // アタック音（金属倍音）
+    const osc1=ac.createOscillator(),osc2=ac.createOscillator(),osc3=ac.createOscillator();
+    const og=ac.createGain();
+    const base=880-type*65;
+    osc1.frequency.value=base; osc2.frequency.value=base*2.76; osc3.frequency.value=base*4.12;
+    osc1.type='triangle'; osc2.type='sine'; osc3.type='sine';
+    osc1.connect(og); osc2.connect(og); osc3.connect(og); og.connect(ac.destination);
+    const dur=0.18+type*0.07, vol=0.28+type*0.04;
+    og.gain.setValueAtTime(vol,ac.currentTime);
+    og.gain.setValueAtTime(vol,ac.currentTime+0.01);
+    og.gain.exponentialRampToValueAtTime(0.001,ac.currentTime+dur);
+    osc1.start(ac.currentTime); osc2.start(ac.currentTime); osc3.start(ac.currentTime);
+    osc1.stop(ac.currentTime+dur); osc2.stop(ac.currentTime+dur); osc3.stop(ac.currentTime+dur);
+    // レベル5以上は低音追加
+    if(type>=5){
+      const sub=ac.createOscillator(), sg=ac.createGain();
+      sub.type='sine'; sub.frequency.value=base*0.5;
+      sub.connect(sg); sg.connect(ac.destination);
+      sg.gain.setValueAtTime(0.15,ac.currentTime);
+      sg.gain.exponentialRampToValueAtTime(0.001,ac.currentTime+0.4);
+      sub.start(ac.currentTime); sub.stop(ac.currentTime+0.4);
+    }
+  }catch(e){}
+}
+
+// ================================================================
+//  ① チューバ合体時のファンファーレ音
+//     複数音を時間差で鳴らす「派手な金管ファンファーレ」
+// ================================================================
+function playFanfare(){
+  try{
+    const ac=new(window.AudioContext||window.webkitAudioContext)();
+    // ファンファーレ音符（周波数, 開始時刻オフセット, 長さ）
+    const notes=[
+      {f:523, t:0.00, d:0.25}, // C5
+      {f:659, t:0.14, d:0.25}, // E5
+      {f:784, t:0.28, d:0.25}, // G5
+      {f:1047,t:0.42, d:0.40}, // C6（長め）
+      {f:784, t:0.56, d:0.20}, // G5（下に戻る）
+      {f:1047,t:0.70, d:0.60}, // C6（締め、長い）
+    ];
+    notes.forEach(({f,t,d})=>{
+      const osc=ac.createOscillator();
+      const gain=ac.createGain();
+      // バンドパスフィルタで金管らしい音色に
+      const bpf=ac.createBiquadFilter();
+      bpf.type='bandpass'; bpf.frequency.value=f*1.8; bpf.Q.value=0.7;
+      osc.type='sawtooth'; // ノコギリ波で金管のような倍音豊かな音色
+      osc.frequency.value=f;
+      // ビブラート（音をゆらす）
+      const vib=ac.createOscillator(), vg=ac.createGain();
+      vib.frequency.value=5.5; vg.gain.value=10;
+      vib.connect(vg); vg.connect(osc.frequency);
+      osc.connect(bpf); bpf.connect(gain); gain.connect(ac.destination);
+      const st=ac.currentTime+t;
+      gain.gain.setValueAtTime(0,st);
+      gain.gain.linearRampToValueAtTime(0.30,st+0.03); // アタック
+      gain.gain.setValueAtTime(0.26,st+d-0.06);        // サステイン
+      gain.gain.exponentialRampToValueAtTime(0.001,st+d+0.08); // リリース
+      osc.start(st); vib.start(st);
+      osc.stop(st+d+0.1); vib.stop(st+d+0.1);
+    });
+    // 低音の支え（ベース音 C3）
+    const bass=ac.createOscillator(), bg=ac.createGain();
+    bass.type='sine'; bass.frequency.value=131;
+    bass.connect(bg); bg.connect(ac.destination);
+    bg.gain.setValueAtTime(0.18,ac.currentTime);
+    bg.gain.exponentialRampToValueAtTime(0.001,ac.currentTime+1.5);
+    bass.start(ac.currentTime); bass.stop(ac.currentTime+1.5);
+  }catch(e){}
+}
+
+// ================================================================
+//  Canvas・ゲーム状態
+// ================================================================
+const canvas=document.getElementById('gameCanvas');
+const ctx=canvas.getContext('2d');
+
+let circles=[],score=0,highScore=0,state='playing';
+let mouseX=W/2, curType=0, nxtType=0, dangerCnt=0;
+
+// ② 連打対策：canDrop フラグの代わりにタイムスタンプ管理
+let lastDropTime=0;    // 最後に落としたミリ秒タイムスタンプ
+let lastDropped=null;  // 最後に落とした Circle オブジェクトの参照
+
+// ================================================================
+//  楽器 Circle クラス（bounceScale で合体バウンスアニメ）
+// ================================================================
+class Circle{
+  constructor(x,y,type){
+    this.x=x; this.y=y; this.type=type;
+    this.r=INSTRUMENTS[type].r;
+    this.vx=0; this.vy=0;
+    this.merging=false;
+    this.bounceScale=1.0; // 1.0より大きい時にバウンスアニメ
+  }
+}
+
+// ================================================================
+//  ユーティリティ
+// ================================================================
+function rndType(){ return Math.floor(Math.random()*4); }
+
+function addScore(v){
+  score+=v;
+  if(score>highScore) highScore=score;
+  document.getElementById('scoreDisplay').textContent=score;
+  document.getElementById('highScoreDisplay').textContent=highScore;
+}
+
+function updateNextLabel(){ drawNextPreview(); }
+
+// ================================================================
+//  ③ 落下可否チェック（連打対策）
+//  ・MIN_DROP_MS 以内は落とせない（最低クールタイム）
+//  ・lastDropped がまだ高速落下中なら待つ（着地まで待つ）
+//  ・MAX_WAIT_MS 以上経過したら無条件で許可（詰まり防止）
+// ================================================================
+function canDropCheck(){
+  if(state!=='playing') return false;
+  const elapsed=Date.now()-lastDropTime;
+  if(elapsed<MIN_DROP_MS) return false;       // 最低クールタイム
+  if(elapsed>=MAX_WAIT_MS) return true;       // 最大待機を超えたら強制許可
+  // lastDropped がフィールドに存在してまだ速く動いていたら待つ
+  if(lastDropped && circles.indexOf(lastDropped)>=0){
+    return Math.abs(lastDropped.vy)<=5.0;
+  }
+  return true;
+}
+
+// ================================================================
+//  落下処理
+// ================================================================
+function drop(x){
+  if(!canDropCheck()) return;
+  const r=INSTRUMENTS[curType].r;
+  x=Math.max(r+1,Math.min(W-r-1,x));
+  const c=new Circle(x,DANGER_Y-r-2,curType);
+  c.vy=1.5;
+  // ② ランダムな横方向の力（±0.8）を加えて自然な落下に
+  c.vx=(Math.random()-0.5)*1.6;
+  circles.push(c);
+  // [DEBUG] 生成確認ログ
+  console.log(`[DROP] type=${INSTRUMENTS[curType].name} x=${x.toFixed(1)} y=${c.y.toFixed(1)} circles=${circles.length}`);
+  lastDropped=c;
+  lastDropTime=Date.now();
+  curType=nxtType; nxtType=rndType();
+  updateNextLabel();
+}
+
+// ================================================================
+//  ④ 物理演算（壁貫通防止・速度制限付き）
+// ================================================================
+function updatePhysics(){
+  for(const c of circles){
+    // 重力
+    c.vy+=GRAVITY;
+
+    // ④ 速度をMAX_VELに制限（壁を突き抜けさせない）
+    c.vx=Math.max(-MAX_VEL,Math.min(MAX_VEL,c.vx));
+    c.vy=Math.max(-MAX_VEL,Math.min(MAX_VEL,c.vy));
+
+    // 位置更新
+    c.x+=c.vx; c.y+=c.vy;
+
+    // 左壁
+    if(c.x-c.r<0){ c.x=c.r; c.vx=Math.abs(c.vx)*BOUNCE; c.vy*=WALL_FRIC; }
+    // 右壁
+    if(c.x+c.r>W){ c.x=W-c.r; c.vx=-Math.abs(c.vx)*BOUNCE; c.vy*=WALL_FRIC; }
+    // 床
+    if(c.y+c.r>H){
+      c.y=H-c.r;
+      c.vy=-Math.abs(c.vy)*BOUNCE;
+      c.vx*=FLOOR_FRIC; // 床の摩擦
+      // 非常に遅い縦方向速度は0に（永遠に微振動しないように）
+      if(Math.abs(c.vy)<0.5) c.vy=0;
+    }
+
+    // ④ ハードクランプ（万一はみ出た場合の安全弁）
+    c.x=Math.max(c.r,Math.min(W-c.r,c.x));
+    c.y=Math.min(H-c.r,c.y);
+
+    // バウンスアニメ更新（合体後の拡縮）
+    if(c.bounceScale!==1.0){
+      c.bounceScale+=(1.0-c.bounceScale)*0.14;
+      if(Math.abs(c.bounceScale-1.0)<0.002) c.bounceScale=1.0;
+    }
+  }
+}
+
+// ================================================================
+//  衝突判定・衝突応答・合体
+// ================================================================
+function resolveCollisions(){
+  const LAST=INSTRUMENTS.length-1; // チューバのインデックス
+  const merges=[];
+  let tubaMatch=null; // チューバ×チューバのペア
+
+  for(let i=0;i<circles.length;i++){
+    for(let j=i+1;j<circles.length;j++){
+      const a=circles[i], b=circles[j];
+      const dx=b.x-a.x, dy=b.y-a.y;
+      const dist=Math.sqrt(dx*dx+dy*dy);
+      const minD=a.r+b.r;
+      if(dist>=minD||dist<0.001) continue;
+
+      // ① チューバ×チューバ → 特別処理
+      if(a.type===LAST && b.type===LAST && !a.merging && !b.merging){
+        a.merging=b.merging=true;
+        tubaMatch=[i,j];
+        break; // 1組見つかれば十分
+      }
+
+      // 同種合体（チューバ以外）
+      if(a.type===b.type && !a.merging && !b.merging && a.type<LAST){
+        a.merging=b.merging=true;
+        merges.push([i,j]);
+        continue;
+      }
+
+      // 衝突応答（押し返す）
+      const nx=dx/dist, ny=dy/dist;
+      const ov=minD-dist;
+      a.x-=nx*ov*0.5; a.y-=ny*ov*0.5;
+      b.x+=nx*ov*0.5; b.y+=ny*ov*0.5;
+
+      // 速度の法線成分を交換
+      const relVn=(a.vx-b.vx)*nx+(a.vy-b.vy)*ny;
+      if(relVn>0) continue;
+      // ③ 小さい球（r<25）は弾みやすくして隙間に詰まりにくくする
+      const smallBallFactor=(a.r<25||b.r<25)?1.4:1.0;
+      const imp=-(1+BOUNCE*smallBallFactor)*relVn*0.5;
+      a.vx+=imp*nx; a.vy+=imp*ny;
+      b.vx-=imp*nx; b.vy-=imp*ny;
+    }
+    if(tubaMatch) break;
+  }
+
+  // ① チューバ特別処理（最優先）
+  if(tubaMatch){
+    const [i,j]=tubaMatch;
+    const a=circles[i], b=circles[j];
+    if(!a||!b) return;
+    const mx=(a.x+b.x)/2, my=(a.y+b.y)/2;
+    addScore(200); // ボーナス +200
+    playFanfare();
+    createTubaEffect(mx,my);
+    // lastDropped が合体した円なら null にリセット
+    if(lastDropped===a||lastDropped===b) lastDropped=null;
+    circles.splice(Math.max(i,j),1);
+    circles.splice(Math.min(i,j),1);
+    return; // このフレームは他の処理をスキップ
+  }
+
+  // 通常合体（1フレームに1組）
+  if(merges.length>0){
+    const [i,j]=merges[0];
+    const a=circles[i], b=circles[j];
+    if(!a||!b) return;
+    const mx=(a.x+b.x)/2, my=(a.y+b.y)/2;
+    const newType=a.type+1;
+    const sv=INSTRUMENTS[newType].score;
+    addScore(sv);
+    playMergeSound(newType);
+    createMergeEffect(mx,my,newType,sv);
+    const merged=new Circle(mx,my,newType);
+    merged.vx=(a.vx+b.vx)/2;
+    merged.vy=(a.vy+b.vy)/2-2.5;
+    merged.bounceScale=1.38; // バウンスアニメ開始
+    // lastDropped の追跡を引き継ぐ
+    if(lastDropped===a||lastDropped===b) lastDropped=merged;
+    circles.splice(Math.max(i,j),1);
+    circles.splice(Math.min(i,j),1);
+    circles.push(merged);
+  }
+}
+
+// ================================================================
+//  ゲームオーバー判定
+// ================================================================
+function checkGameOver(){
+  let over=false;
+  for(const c of circles){
+    if(c.y-c.r<DANGER_Y && Math.abs(c.vy)<0.8){ over=true; break; }
+  }
+  if(over){ if(++dangerCnt>70) gameOver(); }
+  else dangerCnt=Math.max(0,dangerCnt-1);
+}
+
+function gameOver(){
+  state='gameover';
+  document.getElementById('finalScore').textContent=score;
+  document.getElementById('gameOverlay').classList.add('show');
+}
+
+function restartGame(){
+  circles=[]; score=0; state='playing'; dangerCnt=0;
+  particles=[]; flashes=[]; popups=[];
+  lastDropTime=0; lastDropped=null; // リセット
+  curType=rndType(); nxtType=rndType();
+  document.getElementById('scoreDisplay').textContent='0';
+  updateNextLabel();
+  document.getElementById('gameOverlay').classList.remove('show');
+}
+
+// ================================================================
+//  ⑤ 楽器を描画（drawW/drawH による形状の個性化）
+//     当たり判定の radius r はそのままで、
+//     視覚的な縦横比だけを変えることで「それらしい形」に見せる
+// ================================================================
+function drawCircle(x,y,type,alpha,scale){
+  scale=scale||1.0;
+  const inst=INSTRUMENTS[type];
+  const r=inst.r;
+  // 視覚的な描画サイズ（r × 形状係数）
+  const dw=inst.drawW*r; // 横方向の半径
+  const dh=inst.drawH*r; // 縦方向の半径
+  ctx.globalAlpha=alpha??1.0;
+  ctx.save();
+  ctx.translate(x,y);
+  ctx.scale(scale,scale);
+  // グロー効果（影でぼんやりと発光）
+  ctx.shadowColor=inst.col;
+  ctx.shadowBlur=Math.max(6,r*0.25);
+  if(svgImages[type]){
+    // drawW/drawH で非円形に描画
+    ctx.drawImage(svgImages[type],-dw,-dh,dw*2,dh*2);
+  }else{
+    // フォールバック：塗りつぶし円
+    ctx.beginPath(); ctx.arc(0,0,r,0,Math.PI*2);
+    ctx.fillStyle=inst.col; ctx.fill();
+  }
+  ctx.shadowBlur=0;
+  // 楽器名テキスト（下部に表示）
+  const fs=Math.max(7,Math.min(r*0.36,12));
+  ctx.fillStyle='rgba(255,255,255,0.95)';
+  ctx.strokeStyle='rgba(0,0,0,0.45)'; ctx.lineWidth=2.5;
+  ctx.font=`bold ${fs}px sans-serif`;
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+  const ty=r<30?r*0.28:r*0.56;
+  ctx.strokeText(inst.name,0,ty);
+  ctx.fillText(inst.name,0,ty);
+  ctx.restore();
+  ctx.globalAlpha=1.0;
+}
+
+// ================================================================
+//  エフェクト更新・描画
+// ================================================================
+function updateAndDrawEffects(){
+  particles=particles.filter(p=>p.life>0);
+  for(const p of particles){ p.update(); p.draw(ctx); }
+  flashes=flashes.filter(f=>f.life>0);
+  for(const f of flashes){ f.update(); f.draw(ctx); }
+  popups=popups.filter(p=>p.life>0);
+  for(const p of popups){ p.update(); p.draw(ctx); }
+}
+
+// ================================================================
+//  メイン描画
+// ================================================================
+function draw(){
+  // 背景
+  ctx.fillStyle='#080c14';
+  ctx.fillRect(0,0,W,H);
+  // 装飾グリッド
+  ctx.strokeStyle='rgba(255,255,255,0.025)'; ctx.lineWidth=1;
+  for(let x=0;x<W;x+=40){ ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,H);ctx.stroke(); }
+  for(let y=0;y<H;y+=40){ ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke(); }
+  // 壁シャドウ
+  const ls=ctx.createLinearGradient(0,0,30,0);
+  ls.addColorStop(0,'rgba(0,0,0,0.5)');ls.addColorStop(1,'rgba(0,0,0,0)');
+  ctx.fillStyle=ls; ctx.fillRect(0,0,30,H);
+  const rs=ctx.createLinearGradient(W-30,0,W,0);
+  rs.addColorStop(0,'rgba(0,0,0,0)');rs.addColorStop(1,'rgba(0,0,0,0.5)');
+  ctx.fillStyle=rs; ctx.fillRect(W-30,0,30,H);
+
+  // 危険ライン
+  ctx.shadowColor='rgba(255,60,60,0.6)'; ctx.shadowBlur=8;
+  ctx.strokeStyle='rgba(255,80,80,0.60)'; ctx.lineWidth=1.5; ctx.setLineDash([8,6]);
+  ctx.beginPath(); ctx.moveTo(0,DANGER_Y); ctx.lineTo(W,DANGER_Y); ctx.stroke();
+  ctx.setLineDash([]); ctx.shadowBlur=0;
+  ctx.fillStyle='rgba(255,100,100,0.70)'; ctx.font='11px sans-serif';
+  ctx.textAlign='left'; ctx.textBaseline='bottom';
+  ctx.fillText('⚠ DANGER',4,DANGER_Y-2);
+
+  // 楽器
+  for(const c of circles) drawCircle(c.x,c.y,c.type,1.0,c.bounceScale);
+
+  // 落下プレビュー
+  const ok=canDropCheck();
+  if(state==='playing'&&ok){
+    const r=INSTRUMENTS[curType].r;
+    const px=Math.max(r+1,Math.min(W-r-1,mouseX));
+    ctx.strokeStyle='rgba(255,255,255,0.12)'; ctx.lineWidth=1; ctx.setLineDash([4,6]);
+    ctx.beginPath(); ctx.moveTo(px,DANGER_Y); ctx.lineTo(px,H); ctx.stroke();
+    ctx.setLineDash([]);
+    drawCircle(px,DANGER_Y+r+2,curType,0.40,1.0);
+  }
+
+  // クールタイム中はプレビューを薄暗く（「待機中」のフィードバック）
+  if(state==='playing'&&!ok){
+    const r=INSTRUMENTS[curType].r;
+    const px=Math.max(r+1,Math.min(W-r-1,mouseX));
+    drawCircle(px,DANGER_Y+r+2,curType,0.15,1.0);
+  }
+
+  // エフェクト（パーティクル・リング・ポップアップ）
+  updateAndDrawEffects();
+
+  // 危険フラッシュ
+  if(dangerCnt>20){
+    const a=Math.min((dangerCnt-20)/50*0.28,0.28);
+    ctx.fillStyle=`rgba(255,0,0,${a})`; ctx.fillRect(0,0,W,DANGER_Y);
+  }
+
+  ctx.textAlign='left'; ctx.textBaseline='alphabetic';
+}
+
+// ================================================================
+//  ゲームループ
+// ================================================================
+function gameLoop(){
+  try{
+    if(state==='playing'){
+      for(let i=0;i<ITER;i++){ updatePhysics(); resolveCollisions(); }
+      checkGameOver();
+    }
+    draw();
+  }catch(e){
+    // エラーが起きてもループを止めない（原因をコンソールに出力）
+    console.error('[gameLoop error]', e);
+  }
+  requestAnimationFrame(gameLoop);
+}
+
+// ================================================================
+//  イベント
+// ================================================================
+canvas.addEventListener('mousemove',e=>{
+  const rect=canvas.getBoundingClientRect();
+  mouseX=(e.clientX-rect.left)*(W/rect.width);
+});
+canvas.addEventListener('click',e=>{
+  const rect=canvas.getBoundingClientRect();
+  drop((e.clientX-rect.left)*(W/rect.width));
+});
+canvas.addEventListener('touchmove',e=>{
+  e.preventDefault();
+  const rect=canvas.getBoundingClientRect();
+  mouseX=(e.touches[0].clientX-rect.left)*(W/rect.width);
+},{passive:false});
+canvas.addEventListener('touchend',e=>{
+  e.preventDefault();
+  const rect=canvas.getBoundingClientRect();
+  drop((e.changedTouches[0].clientX-rect.left)*(W/rect.width));
+},{passive:false});
+
+// ================================================================
+//  起動
+// ================================================================
+preloadSVGs().then(()=>{
+  curType=rndType(); nxtType=rndType();
+  updateNextLabel();
+  // [DEBUG] SVGロード完了 → ループ開始
+  const loaded=svgImages.filter(Boolean).length;
+  console.log(`[INIT] SVG loaded: ${loaded}/${INSTRUMENTS.length}  curType=${curType} nxtType=${nxtType}`);
+  gameLoop();
+});
+</script>
+</body>
+</html>
